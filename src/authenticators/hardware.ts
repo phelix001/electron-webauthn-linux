@@ -5,9 +5,10 @@
 
 import { execFile, spawn } from 'child_process';
 import { createHash } from 'crypto';
-import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { constants } from 'fs';
+import { access, mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { delimiter, join } from 'path';
 import { promisify } from 'util';
 
 import { base64urlDecode, base64urlEncode } from '../helpers/serialization';
@@ -68,25 +69,64 @@ async function withInputFile<T>(input: string, fn: (path: string) => Promise<T>)
   }
 }
 
-/** True if a client PIN is set on the device (`options: ..., clientPin, ...`). */
-async function deviceHasPin(device: string): Promise<boolean> {
+interface DeviceOptions {
+  /** A client PIN is set on the device. */
+  clientPin: boolean;
+  /** CTAP 2.1 PIN/UV auth tokens: the device accepts the `uv` option and answers PIN-required. */
+  pinUvAuthToken: boolean;
+  /** Built-in user verification (e.g. a fingerprint reader) is configured. */
+  uv: boolean;
+}
+
+/** Parse the `options:` line of `fido2-token -I` (false options are printed with a `no` prefix). */
+async function deviceOptions(device: string): Promise<DeviceOptions> {
+  let enabled = new Set<string>();
   try {
-    const { stdout } = await execFileAsync('fido2-token', ['-I', device]);
-    return /^options:.*(^|[\s,:])clientPin(\s|,|$)/m.test(stdout);
+    const { stdout } = await execFileAsync(await tool('fido2-token'), ['-I', device]);
+    const line = /^options:(.*)$/m.exec(stdout);
+    if (line) enabled = new Set(line[1].split(',').map((o) => o.trim()));
   } catch {
-    return false;
+    // Treated as a device without PIN or UV.
   }
+  return {
+    clientPin: enabled.has('clientPin'),
+    pinUvAuthToken: enabled.has('pinUvAuthToken'),
+    uv: enabled.has('uv'),
+  };
 }
 
 export type PinProvider = (rpId: string) => Promise<string | null>;
 
-async function commandExists(cmd: string): Promise<boolean> {
-  try {
-    await execFileAsync('which', [cmd]);
-    return true;
-  } catch {
-    return false;
+// Apps started from the macOS GUI do not inherit the shell's PATH, so the usual
+// Homebrew and MacPorts prefixes are searched as well.
+const EXTRA_TOOL_DIRS =
+  process.platform === 'darwin' ? ['/opt/homebrew/bin', '/usr/local/bin', '/opt/local/bin'] : [];
+
+const toolPaths = new Map<string, string>();
+
+/** Absolute path of a libfido2 tool, or null if it is not installed. */
+async function resolveTool(cmd: string): Promise<string | null> {
+  const cached = toolPaths.get(cmd);
+  if (cached) return cached;
+
+  const dirs = [...(process.env.PATH || '').split(delimiter), ...EXTRA_TOOL_DIRS];
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const candidate = join(dir, cmd);
+    try {
+      await access(candidate, constants.X_OK);
+      toolPaths.set(cmd, candidate);
+      return candidate;
+    } catch {
+      // Not in this directory.
+    }
   }
+  return null;
+}
+
+/** Path to run a libfido2 tool; falls back to the bare name so a missing tool fails at spawn. */
+async function tool(cmd: string): Promise<string> {
+  return (await resolveTool(cmd)) ?? cmd;
 }
 
 /**
@@ -95,12 +135,12 @@ async function commandExists(cmd: string): Promise<boolean> {
  */
 async function discoverDevices(): Promise<string[]> {
   try {
-    const { stdout } = await execFileAsync('fido2-token', ['-L']);
+    const { stdout } = await execFileAsync(await tool('fido2-token'), ['-L']);
     return stdout
       .trim()
       .split('\n')
       .filter((line) => line.length > 0)
-      .map((line) => line.split(':')[0].trim())
+      .map((line) => line.split(': ')[0].trim())
       .filter((path) => path.length > 0);
   } catch {
     return [];
@@ -168,40 +208,53 @@ export class HardwareKeyBackend implements AuthenticatorBackend {
   constructor(private pinProvider?: PinProvider) {}
 
   /**
-   * Decide whether to pass -v and, if the key has a PIN, collect it.
+   * Decide which user-verification arguments to pass and, if the key has a PIN, collect it.
    * 'required' always asks for UV; 'preferred' only when a PIN is set.
    */
   private async resolveUv(
     device: string,
     rpId: string,
     userVerification: string | undefined,
-  ): Promise<{ uv: boolean; pin: string }> {
-    if (userVerification !== 'required' && userVerification !== 'preferred') {
-      return { uv: false, pin: '' };
+    operation: 'create' | 'get',
+  ): Promise<{ uvArgs: string[]; pin: string }> {
+    const wanted = userVerification === 'required' || userVerification === 'preferred';
+    const options = await deviceOptions(device);
+    // CTAP 2.0 keys (no PIN/UV auth tokens, no built-in UV) reject the `uv` option with
+    // FIDO_ERR_UNSUPPORTED_OPTION before any PIN is asked for.
+    const legacyPin = options.clientPin && !options.pinUvAuthToken && !options.uv;
+    // Such a key demands its PIN for every makeCredential once one is set.
+    const pinForced = legacyPin && operation === 'create';
+
+    if (!wanted && !pinForced) {
+      return { uvArgs: [], pin: '' };
     }
-    const hasPin = await deviceHasPin(device);
-    if (!hasPin) {
-      return { uv: userVerification === 'required', pin: '' };
+    if (!options.clientPin) {
+      return { uvArgs: userVerification === 'required' ? ['-v'] : [], pin: '' };
     }
     if (!this.pinProvider) {
       throw new Error('Security key requires a PIN but no PIN prompt is configured');
     }
     const pin = await this.pinProvider(rpId);
     if (!pin) throw new Error('PIN entry cancelled');
-    return { uv: true, pin: pin + '\n' };
+
+    if (!legacyPin) {
+      return { uvArgs: ['-v'], pin: pin + '\n' };
+    }
+    // fido2-cred asks for the PIN when the key answers PIN-required; fido2-assert has to be told.
+    return { uvArgs: operation === 'get' ? ['-t', 'pin=true'] : [], pin: pin + '\n' };
   }
 
   /** True if the libfido2 tools are installed (cached; says nothing about a key being plugged in). */
   async hasTools(): Promise<boolean> {
     if (this.toolsAvailable !== null) return this.toolsAvailable;
 
-    const [hasCred, hasAssert, hasToken] = await Promise.all([
-      commandExists('fido2-cred'),
-      commandExists('fido2-assert'),
-      commandExists('fido2-token'),
+    const paths = await Promise.all([
+      resolveTool('fido2-cred'),
+      resolveTool('fido2-assert'),
+      resolveTool('fido2-token'),
     ]);
 
-    this.toolsAvailable = hasCred && hasAssert && hasToken;
+    this.toolsAvailable = paths.every((p) => p !== null);
     return this.toolsAvailable;
   }
 
@@ -247,15 +300,17 @@ export class HardwareKeyBackend implements AuthenticatorBackend {
       args.push('-r');
     }
 
-    const { uv, pin } = await this.resolveUv(
+    const { uvArgs, pin } = await this.resolveUv(
       device,
       options.rpId,
       options.authenticatorSelection?.userVerification,
+      'create',
     );
-    if (uv) args.push('-v');
+    args.push(...uvArgs);
 
+    const credTool = await tool('fido2-cred');
     const { stdout } = await withInputFile(input, (file) =>
-      runTool('fido2-cred', [...args, '-i', file, device], pin, (options.timeout || 60) * 1000),
+      runTool(credTool, [...args, '-i', file, device], pin, (options.timeout || 60) * 1000),
     );
 
     // fido2-cred(1) OUTPUT FORMAT: client data hash, rp id, format, CBOR authenticator data,
@@ -296,6 +351,38 @@ export class HardwareKeyBackend implements AuthenticatorBackend {
     };
   }
 
+  /**
+   * Credential id (base64url) of the resident credential for `rpId` whose user id is
+   * `userId` (base64), from `fido2-token -L -k`. Listing needs the PIN; '' if unavailable.
+   */
+  private async residentCredentialId(
+    device: string,
+    rpId: string,
+    userId: string,
+    pin: string,
+  ): Promise<string> {
+    if (!pin) return '';
+    try {
+      const { stdout } = await runTool(
+        await tool('fido2-token'),
+        ['-L', '-k', rpId, device],
+        pin,
+        30_000,
+      );
+      // fido2-token(1): `<index>: <credential id> <display name> <user id> <type> <protection> ...`
+      // The display name may contain spaces; ids are base64 and never do.
+      for (const line of stdout.split('\n')) {
+        const fields = line.trim().split(/\s+/);
+        if (fields.length >= 4 && fields.slice(2).includes(userId)) {
+          return base64urlEncode(Buffer.from(fields[1], 'base64'));
+        }
+      }
+    } catch (err) {
+      console.warn('[electron-webauthn-linux] resident credential lookup failed:', (err as Error).message);
+    }
+    return '';
+  }
+
   async getAssertion(options: GetOptions): Promise<GetResult> {
     const devices = await discoverDevices();
     if (devices.length === 0) {
@@ -311,13 +398,20 @@ export class HardwareKeyBackend implements AuthenticatorBackend {
     );
     const clientDataHash = createHash('sha256').update(clientDataJSON).digest();
 
-    const { uv, pin } = await this.resolveUv(device, options.rpId, options.userVerification);
-    const args = ['-G'];
-    if (uv) args.push('-v');
-
+    const { uvArgs, pin } = await this.resolveUv(
+      device,
+      options.rpId,
+      options.userVerification,
+      'get',
+    );
     // fido2-assert(1) takes at most one (non-resident) credential id per run, so try each
     // allowed credential in turn; no allowCredentials means a resident (discoverable) credential.
     const allowed = options.allowCredentials?.map((c) => c.id) ?? [];
+    const resident = allowed.length === 0;
+    // -r prints the user id of a resident credential (and every assertion if the key holds several).
+    const args = ['-G', ...(resident ? ['-r'] : []), ...uvArgs];
+    const assertTool = await tool('fido2-assert');
+
     const candidates: Array<string | null> = allowed.length > 0 ? allowed : [null];
     const timeoutMs = (options.timeout || 60) * 1000;
 
@@ -333,7 +427,7 @@ export class HardwareKeyBackend implements AuthenticatorBackend {
       let stdout: string;
       try {
         ({ stdout } = await withInputFile(input, (file) =>
-          runTool('fido2-assert', [...args, '-i', file, device], pin, timeoutMs),
+          runTool(assertTool, [...args, '-i', file, device], pin, timeoutMs),
         ));
       } catch (err) {
         lastError = err;
@@ -350,11 +444,13 @@ export class HardwareKeyBackend implements AuthenticatorBackend {
 
       const authData = unwrapAuthData(Buffer.from(lines[2], 'base64'), options.rpId);
       const signature = Buffer.from(lines[3], 'base64');
-      const userHandle = lines.length >= 5 && lines[4]
-        ? base64urlEncode(Buffer.from(lines[4], 'base64'))
-        : null;
-      // shortcut: fido2-assert does not print the credential id for resident credentials; empty then, upgrade via fido2-token -L -k if needed.
-      const credentialId = credId ?? '';
+      // shortcut: with several resident credentials for this site the first assertion is used; upgrade to an account chooser.
+      const userId = lines.length >= 5 && lines[4] ? lines[4] : null;
+      const userHandle = userId ? base64urlEncode(Buffer.from(userId, 'base64')) : null;
+      // fido2-assert does not print the credential id of a resident credential; the relying
+      // party needs it, so it is looked up on the key by user id.
+      const credentialId =
+        credId ?? (userId ? await this.residentCredentialId(device, options.rpId, userId, pin) : '');
 
       return {
         credentialId,
