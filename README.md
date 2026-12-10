@@ -165,7 +165,12 @@ sudo dnf install libfido2-devel fido2-tools
 
 # Arch
 sudo pacman -S libfido2
+
+# macOS (hardware keys only)
+brew install libfido2
 ```
+
+On macOS only this hardware backend is available: Electron cannot prompt for a security key PIN there, so USB keys are routed through libfido2 as on Linux. The tools are also looked up in the Homebrew and MacPorts prefixes, because GUI apps do not inherit the shell `PATH`.
 
 The backend discovers connected devices via `fido2-token -L` and delegates operations to `fido2-cred` (registration) and `fido2-assert` (authentication).
 

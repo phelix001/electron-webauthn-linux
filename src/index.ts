@@ -59,9 +59,10 @@ let manager: AuthenticatorManager | null = null;
  *   webview.executeJavaScript(getWebAuthnPageScript());
  */
 export async function setupWebAuthn(options?: SetupOptions): Promise<void> {
-  // Only meaningful on Linux; on other platforms, Electron handles WebAuthn natively
-  if (process.platform !== 'linux') {
-    console.log('[electron-webauthn-linux] Not Linux, skipping WebAuthn setup');
+  // Linux has no WebAuthn in Electron at all. On macOS Electron cannot prompt for a
+  // security key PIN, so hardware keys are routed through libfido2 there as well.
+  if (process.platform !== 'linux' && process.platform !== 'darwin') {
+    console.log('[electron-webauthn-linux] Unsupported platform, skipping WebAuthn setup');
     return;
   }
 
